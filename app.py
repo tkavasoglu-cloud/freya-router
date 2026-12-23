@@ -9,6 +9,9 @@ import hmac
 import json
 import logging
 import threading
+import hashlib
+import sqlite3
+import time
 from flask import Flask, request, jsonify
 from twilio.twiml.messaging_response import MessagingResponse
 from twilio.rest import Client
@@ -33,6 +36,38 @@ TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
 TWILIO_WEBHOOK_URL = os.environ.get("TWILIO_WEBHOOK_URL", "")
 MANYCHAT_WEBHOOK_SECRET = os.environ.get("MANYCHAT_WEBHOOK_SECRET", "")
 GIRIS_DOGRULAMA = os.environ.get("GIRIS_DOGRULAMA", "kayit")
+
+# Cift mesaj (22 Ara 2026, haftalik kalite taramasi): ayni gonderenden CIFT_PENCERE saniye icinde gelen ayni metin tek mesajdir; ikincisi n8n'e gitmez
+# (iki cevap, ikincisi iletilemeyip hata cevabi doguruyordu). Gunicorn iki isci calistirir: durum sureclerce ortak sqlite dosyasinda (metin yalniz ozetiyle).
+CIFT_PENCERE = float(os.environ.get("CIFT_PENCERE", "5"))
+CIFT_DB = os.environ.get("CIFT_DB", "/tmp/freya-router-cift.sqlite")
+
+
+def cift_mesaj_mi(kanal, gonderen, metin, simdi=None):
+    """Ayni gonderenden pencere icinde ayni metin daha once geldiyse True. Hata olursa False (mesaj yutulmaz)."""
+    if not gonderen or not metin:
+        return False
+    simdi = time.time() if simdi is None else simdi
+    anahtar = hashlib.sha256(f"{kanal}|{gonderen}|{metin.strip()}".encode("utf-8")).hexdigest()
+    try:
+        con = sqlite3.connect(CIFT_DB, timeout=5, isolation_level=None)
+        try:
+            con.execute("CREATE TABLE IF NOT EXISTS son (anahtar TEXT PRIMARY KEY, zaman REAL)")
+            con.execute("BEGIN IMMEDIATE")
+            satir = con.execute("SELECT zaman FROM son WHERE anahtar = ?", (anahtar,)).fetchone()
+            cift = bool(satir) and simdi - satir[0] <= CIFT_PENCERE
+            if not cift:
+                con.execute("INSERT OR REPLACE INTO son (anahtar, zaman) VALUES (?, ?)", (anahtar, simdi))
+            con.execute("DELETE FROM son WHERE zaman < ?", (simdi - 3600,))
+            con.execute("COMMIT")
+            return cift
+        finally:
+            con.close()
+    except Exception as e:
+        logger_cift = logging.getLogger(__name__)
+        logger_cift.error(f"Cift mesaj denetimi calismadi, mesaj isleniyor: {e}")
+        return False
+
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -227,6 +262,9 @@ def whatsapp_incoming():
 
         clean_number = from_number.replace("whatsapp:", "").replace("+", "")
         logger.info(f"WhatsApp mesaj: {mask_number(clean_number)} ({len(body)} karakter)")
+        if cift_mesaj_mi("whatsapp", clean_number, body):
+            logger.info(f"WhatsApp: ayni mesaj {CIFT_PENCERE:g} sn icinde ikinci kez geldi, tek mesaj sayildi ({mask_number(clean_number)})")
+            return str(MessagingResponse())
 
         to_number = request.form.get("To", "")
         if twilio_rest_ready() and to_number:
@@ -301,6 +339,9 @@ def manychat_incoming():
             return jsonify({"status": "no_message"}), 200
 
         logger.info(f"Instagram DM: {mask_number(subscriber_id)} ({len(message)} karakter)")
+        if cift_mesaj_mi("instagram", subscriber_id, message):
+            logger.info(f"Instagram: ayni mesaj {CIFT_PENCERE:g} sn icinde ikinci kez geldi, tek mesaj sayildi ({mask_number(subscriber_id)})")
+            return jsonify({"status": "duplicate"}), 200
 
         # Background thread'de n8n'e gonder ve ManyChat API ile yanit gonder
         thread = threading.Thread(

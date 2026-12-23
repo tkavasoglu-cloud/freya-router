@@ -7,6 +7,10 @@ import os
 import unittest
 from unittest import mock
 
+# Cift mesaj denetimi diger testlerde kapali (ayni mesaj art arda gonderiliyor); CiftMesaj kendi penceresiyle acar
+os.environ["CIFT_PENCERE"] = "-1"
+os.environ.setdefault("CIFT_DB", os.path.join(__import__("tempfile").mkdtemp(), "c.sqlite"))
+
 
 def yukle(sir):
     with mock.patch.dict(os.environ, {"N8N_WEBHOOK_SECRET": sir}):
@@ -185,3 +189,40 @@ class TurkceKarakter(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CiftMesaj(unittest.TestCase):
+    """22 Ara 2026: ayni gonderenden 1 sn arayla ayni otomatik mesaj iki kez geldi, bot ikisine de cevap yazdi."""
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {"CIFT_DB": os.path.join(self.d, "c.sqlite"), "CIFT_PENCERE": "5", "N8N_WEBHOOK_SECRET": ""}):
+            import app
+            self.app = importlib.reload(app)
+
+    def test_pencere_icinde_ikinci_ayni_mesaj_cift(self):
+        a = self.app
+        self.assertFalse(a.cift_mesaj_mi("whatsapp", "905000000011", "Merhaba", simdi=1000))
+        self.assertTrue(a.cift_mesaj_mi("whatsapp", "905000000011", "Merhaba ", simdi=1001))
+
+    def test_farkli_metin_gonderen_kanal_ya_da_pencere_disi_cift_degil(self):
+        a = self.app
+        a.cift_mesaj_mi("whatsapp", "905000000011", "Merhaba", simdi=1000)
+        self.assertFalse(a.cift_mesaj_mi("whatsapp", "905000000011", "Fiyat nedir", simdi=1001))
+        self.assertFalse(a.cift_mesaj_mi("whatsapp", "905000000022", "Merhaba", simdi=1001))
+        self.assertFalse(a.cift_mesaj_mi("instagram", "905000000011", "Merhaba", simdi=1001))
+        self.assertFalse(a.cift_mesaj_mi("whatsapp", "905000000011", "Merhaba", simdi=1010))
+
+    def test_veritabani_acilamazsa_mesaj_yutulmaz(self):
+        a = self.app
+        with mock.patch.object(a, "CIFT_DB", "/olmayan/klasor/x.sqlite"):
+            self.assertFalse(a.cift_mesaj_mi("whatsapp", "905000000011", "Merhaba", simdi=1000))
+            self.assertFalse(a.cift_mesaj_mi("whatsapp", "905000000011", "Merhaba", simdi=1001))
+
+    def test_whatsapp_ikinci_istek_n8ne_gitmez(self):
+        a = self.app
+        with mock.patch.object(a, "send_to_n8n", return_value={"reply": "cevap"}) as n8n, mock.patch.object(a, "twilio_rest_ready", return_value=False):
+            c = a.app.test_client()
+            for _ in range(2):
+                c.post("/whatsapp/incoming", data={"From": "whatsapp:+905000000011", "Body": "Merhaba", "To": "whatsapp:+908500000000"})
+        self.assertEqual(n8n.call_count, 1)
